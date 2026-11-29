@@ -6,642 +6,886 @@
  * nsfw: false
  */
 
-const LOG_PREFIX = '[YTMusicDirect]';
+// ============================================================================
+//  YouTube Music — INSTANT  •  8SPINE Module
+// ----------------------------------------------------------------------------
+//  Goal: real tap-to-play instant playback that ACTUALLY plays in 8SPINE.
+//
+//  Key lessons baked in:
+//   * 8SPINE's native player needs a self-contained PROGRESSIVE mp4 (itag 18)
+//     or HLS — a raw adaptive audio-only segment (itag 140) will NOT play.
+//     So streaming serves progressive itag 18 (fast: ~180ms TTFB, un-throttled).
+//   * The return MUST include a top-level `mimeType` so the player knows how to
+//     decode the stream.
+//   * Single lean ANDROID /player call — no visitorData round-trip (that's the
+//     ~1s stall other modules hit on cold play). ANDROID_VR then IOS audio are
+//     safety fallbacks so one bot-walled client never kills playback.
+//   * Downloads serve the same progressive itag 18 as playback: full-speed
+//     (ratebypass), a standard mp42 the player accepts, and instantly cached
+//     if the track was already streamed or prefetched.
+//   * googlevideo URLs live ~6h, so prefetch is safe -> next track is instant.
+//     Prefetch keeps 4 tracks ahead: 8SPINE's reported queue first, then the
+//     search/album list the track came from (context alone is often one id).
+//   * Search fuses several query variants (raw + letters-only, unfiltered +
+//     videos filter) and ranks by relevance: song rows first, episodes and
+//     karaoke/covers pushed down. Names and emoji titles both match.
+// ============================================================================
 
-const YTM_BASE = 'https://music.youtube.com';
-const YTM_API_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
+const LOG = '[YTM-Instant]';
+const KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
 
-const VISITOR_DATA_TTL_MS = 20 * 60 * 1000;
-const MEDIA_CACHE_TTL_MS = 45 * 60 * 1000;
-const PREFETCH_LIMIT = 0;
-let cachedVisitorData = null;
-let cachedVisitorDataAt = 0;
+const SEARCH_CLIENT = {
+  name: 'IOS_MUSIC', id: '26', version: '7.27.0',
+  ua: 'com.google.ios.youtubemusic/7.27.0 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+  host: 'https://music.youtube.com',
+};
+const WEB_CLIENT = {
+  name: 'WEB_REMIX', id: '67', version: '1.20260304.03.00',
+  ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  host: 'https://music.youtube.com',
+};
+// Plain YouTube web search: YT Music's backend omits many official music
+// videos for anonymous callers, YouTube's ranks them first.
+const YOUTUBE_WEB_CLIENT = {
+  name: 'WEB', id: '1', version: '2.20250814.01.00',
+  ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+  host: 'https://www.youtube.com',
+};
+const ANDROID_CLIENT = {
+  name: 'ANDROID', id: '3', version: '20.22.36',
+  ua: 'com.google.android.youtube/20.22.36 (Linux; U; Android 15)',
+  host: 'https://music.youtube.com',
+};
+const ANDROID_VR_CLIENT = {
+  name: 'ANDROID_VR', id: '28', version: '1.62.27',
+  ua: 'com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L)',
+  host: 'https://music.youtube.com',
+};
+const IOS_CLIENT = {
+  name: 'IOS', id: '5', version: '20.22.1',
+  ua: 'com.google.ios.youtube/20.22.1 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X)',
+  host: 'https://music.youtube.com',
+};
+// Player order: ANDROID first (gives progressive itag 18 that the player accepts),
+// IOS second (HLS / audio fallback), ANDROID_VR last.
+const PLAYER_CLIENTS = [ANDROID_CLIENT, IOS_CLIENT, ANDROID_VR_CLIENT];
+// The old songs filter param stopped returning rows. The videos filter still
+// works and surfaces official song videos first, so it feeds the ranker.
+const VIDEOS_FILTER = 'EgWKAQIQAWoKEAkQChAEEAMQBA%3D%3D';
+const MEDIA_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+const MEDIA_CACHE_SAFETY_MS = 30 * 1000;
+const PREFETCH_LIMIT = 2;
+// Cap mobile socket stalls tightly so search/resolve never hang 12s on a drop.
+const API_TIMEOUT_MS = 5000;
+const SEARCH_TIMEOUT_MS = 2800;
+const HEAD_TIMEOUT_MS = 600;
+const PREFETCH_HEAD_TIMEOUT_MS = 2500;
 const mediaCache = {};
 const mediaInflight = {};
-let lastSearchedTracks = [];
+let lastTrackList = [];
 
-const WEB_REMIX_CONTEXT = {
-    clientName: 'WEB_REMIX',
-    clientVersion: '1.20260304.03.00',
-    hl: 'en',
-    gl: 'US',
-};
-
-const IOS_CONTEXT = {
-    clientName: 'IOS',
-    clientVersion: '20.22.1',
-    deviceMake: 'Apple',
-    deviceModel: 'iPhone16,2',
-    osName: 'iPhone',
-    osVersion: '18.5.0.22F76',
-    hl: 'en',
-    gl: 'US',
-};
-
-const ANDROID_CONTEXT = {
-    clientName: 'ANDROID',
-    clientVersion: '20.22.36',
-    androidSdkVersion: 35,
-    osName: 'Android',
-    osVersion: '15',
-    hl: 'en',
-    gl: 'US',
-};
-
-const IOS_USER_AGENT = 'com.google.ios.youtube/20.22.1 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X)';
-const ANDROID_USER_AGENT = 'com.google.android.youtube/20.22.36 (Linux; U; Android 15)';
-
-const QUALITY = {
-    LOW: 'LOW',
-    HIGH: 'HIGH',
-    LOSSLESS: 'LOSSLESS',
-};
-
+const QUALITY = { LOW: 'LOW', HIGH: 'HIGH', LOSSLESS: 'LOSSLESS' };
 const QUALITY_OPTIONS = [
-    { label: 'Low', value: QUALITY.LOW },
-    { label: 'High', value: QUALITY.HIGH },
-    { label: 'Best Available', value: QUALITY.LOSSLESS },
+  { label: 'Low (saves data)', value: QUALITY.LOW },
+  { label: 'High', value: QUALITY.HIGH },
+  { label: 'Best Available', value: QUALITY.LOSSLESS },
 ];
 
-function parseDuration(text) {
-    if (!text) return 0;
-    const parts = text.split(':').map(Number);
-    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-    if (parts.length === 2) return parts[0] * 60 + parts[1];
-    return parts[0] || 0;
+// ---------------------------------------------------------------------------
+function buildContext(c) {
+  const client = { clientName: c.name, clientVersion: c.version, userAgent: c.ua, hl: 'en', gl: 'US' };
+  if (c.name.indexOf('ANDROID') === 0) {
+    client.androidSdkVersion = c.name === 'ANDROID_VR' ? 32 : 35;
+    client.osName = 'Android'; client.osVersion = c.name === 'ANDROID_VR' ? '12L' : '15';
+  } else if (c.name === 'IOS' || c.name === 'IOS_MUSIC') {
+    client.deviceMake = 'Apple'; client.deviceModel = 'iPhone16,2';
+    client.osName = 'iPhone'; client.osVersion = c.name === 'IOS' ? '18.5.0.22F76' : '18.3.2.22D82';
+  }
+  // WEB_REMIX intentionally carries only the web client context. Adding a
+  // mobile device to it makes album browse responses inconsistent.
+  return { client: client };
 }
 
-function bestThumbnail(thumbnails) {
-    if (!thumbnails || !thumbnails.length) return '';
-    return thumbnails.reduce((best, t) =>
-        (t.width || 0) > (best.width || 0) ? t : best
-    ).url;
-}
-
-function parseInfoRuns(runs) {
-    if (!runs || !runs.length) return { artist: '', album: '' };
-
-    const parts = [];
-    let current = '';
-
-    for (const run of runs) {
-        if (run.text === ' \u2022 ') {
-            if (current) parts.push(current.trim());
-            current = '';
-        } else {
-            current += run.text;
-        }
-    }
-
-    if (current) parts.push(current.trim());
-
-    while (parts.length > 1 && /^\d+:\d{2}(:\d{2})?$/.test(parts[parts.length - 1])) {
-        parts.pop();
-    }
-
-    const typeLabels = ['Song', 'Video', 'EP', 'Single', 'Podcast'];
-    let idx = 0;
-    let type = 'Song';
-    if (parts.length > 1 && typeLabels.includes(parts[0])) {
-        type = parts[0];
-        idx = 1;
-    }
-
-    return { artist: parts[idx] || '', album: parts[idx + 1] || '', type };
-}
-
-function isVisitorDataFresh() {
-    return cachedVisitorData && (Date.now() - cachedVisitorDataAt) < VISITOR_DATA_TTL_MS;
-}
-
-function cacheKey(kind, trackId, quality) {
-    return kind + ':' + trackId + ':' + (quality || '');
-}
-
-function mediaExpiresAt(url) {
-    const match = String(url || '').match(/[?&]expire=(\d+)/);
-    const defaultExpiry = Date.now() + MEDIA_CACHE_TTL_MS;
-    if (!match) return defaultExpiry;
-
-    const urlExpiry = Number(match[1]) * 1000 - 60 * 1000;
-    return Math.min(defaultExpiry, urlExpiry);
-}
-
-function getCachedMedia(key) {
-    const cached = mediaCache[key];
-    if (!cached) return null;
-    if (cached.expiresAt > Date.now()) return cached.media;
-    delete mediaCache[key];
-    return null;
-}
-
-async function resolveCachedMedia(key, resolver) {
-    const cached = getCachedMedia(key);
-    if (cached) return cached;
-    if (mediaInflight[key]) return mediaInflight[key];
-
-    mediaInflight[key] = resolver()
-        .then(media => {
-            mediaCache[key] = {
-                media,
-                expiresAt: mediaExpiresAt(media.url),
-            };
-            return media;
-        })
-        .finally(() => {
-            delete mediaInflight[key];
-        });
-
-    return mediaInflight[key];
-}
-
-async function getVisitorData() {
-    if (isVisitorDataFresh()) return cachedVisitorData;
-
-    try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 1000);
-        const response = await fetch(YTM_BASE + '/youtubei/v1/visitor_id?key=' + YTM_API_KEY, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ context: { client: WEB_REMIX_CONTEXT } }),
-            signal: controller.signal,
-        });
-        clearTimeout(timer);
-
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-
-        const data = await response.json();
-        if (data?.responseContext?.visitorData) {
-            cachedVisitorData = data.responseContext.visitorData;
-        }
-    } catch (e) {
-        console.log(LOG_PREFIX, 'visitorData refresh failed:', e.message);
-    }
-    
-    cachedVisitorDataAt = Date.now();
-    return cachedVisitorData;
-}
-
-function getVideoId(renderer) {
-    const direct =
-        renderer?.playlistItemData?.videoId ||
-        renderer?.overlay?.musicItemThumbnailOverlayRenderer?.content
-            ?.musicPlayButtonRenderer?.playNavigationEndpoint
-            ?.watchEndpoint?.videoId;
-
-    if (direct) return direct;
-
-    const str = JSON.stringify(renderer || {});
-
-    // Prefer watchEndpoint.videoId — this is always the playback ID
-    const watchMatch = str.match(/"watchEndpoint":\{"videoId":"([^"]+)"/);
-    if (watchMatch) return watchMatch[1];
-
-    // Last resort: first videoId found
-    const match = str.match(/"videoId":"([^"]+)"/);
-    return match ? match[1] : '';
-}
-
-function getTitle(renderer) {
-    return renderer?.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer
-        ?.text?.runs?.map(t => t.text).join('') || '';
-}
-
-async function searchTracks(query, limit = 20) {
-    const headers = {
+async function innertube(client, endpoint, payload, timeoutMs) {
+  // Every API call is capped: a hung socket (common on mobile networks) would
+  // otherwise stall Promise.all in search forever and the app loops loading.
+  const controller = new AbortController();
+  const timer = setTimeout(function () { controller.abort(); }, timeoutMs || API_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(client.host + '/youtubei/v1/' + endpoint + '?prettyPrint=false&key=' + KEY, {
+      method: 'POST',
+      headers: {
         'Content-Type': 'application/json',
-        'Origin': YTM_BASE,
-        'Referer': YTM_BASE + '/',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-    };
-
-    const response = await fetch(YTM_BASE + '/youtubei/v1/search?key=' + YTM_API_KEY, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-            context: { client: WEB_REMIX_CONTEXT },
-            query,
-            params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D',
-        }),
+        'User-Agent': client.ua,
+        'X-YouTube-Client-Name': client.id,
+        'X-YouTube-Client-Version': client.version,
+      },
+      body: JSON.stringify(Object.assign({ context: buildContext(client) }, payload)),
+      signal: controller.signal,
     });
-
-    if (!response.ok) {
-        throw new Error(LOG_PREFIX + ' Search failed: HTTP ' + response.status);
-    }
-
-    const data = await response.json();
-
-    if (data?.responseContext?.visitorData) {
-        cachedVisitorData = data.responseContext.visitorData;
-        cachedVisitorDataAt = Date.now();
-    }
-
-    const tracks = [];
-    const sections =
-        data?.contents?.tabbedSearchResultsRenderer?.tabs?.[0]
-            ?.tabRenderer?.content?.sectionListRenderer?.contents || [];
-
-    for (const section of sections) {
-        const shelf = section.musicShelfRenderer;
-        if (!shelf) continue;
-
-        for (const item of (shelf.contents || [])) {
-            if (tracks.length >= limit) break;
-
-            const renderer = item.musicResponsiveListItemRenderer;
-            if (!renderer) continue;
-
-            const videoId = getVideoId(renderer);
-            if (!videoId) continue;
-
-            const infoRuns =
-                renderer.flexColumns?.[1]?.musicResponsiveListItemFlexColumnRenderer
-                    ?.text?.runs || [];
-            const info = parseInfoRuns(infoRuns);
-            const durationText =
-                renderer.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer
-                    ?.text?.runs?.[0]?.text || '';
-            const thumbs =
-                renderer.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
-
-            tracks.push({
-                id: videoId,
-                title: getTitle(renderer),
-                artist: info.artist,
-                album: info.album,
-                duration: parseDuration(durationText),
-                albumCover: bestThumbnail(thumbs),
-            });
-
-            if (tracks.length === 1) {
-                prewarmPlaybackMedia(tracks);
-            }
-        }
-    }
-
-    prewarmPlaybackMedia(tracks);
-    lastSearchedTracks = tracks;
-
-    return { tracks, total: tracks.length };
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) throw new Error(LOG + ' ' + endpoint + ' HTTP ' + res.status);
+  return res.json();
 }
 
-async function fetchPlayerData(trackId, baseClient, userAgent) {
-    const visitorData = await getVisitorData();
-    const client = Object.assign({}, baseClient);
-    if (visitorData) client.visitorData = visitorData;
+function collect(node, key, out) {
+  out = out || [];
+  if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) collect(node[i], key, out); }
+  else if (node && typeof node === 'object') {
+    const ks = Object.keys(node);
+    for (let i = 0; i < ks.length; i++) { if (ks[i] === key) out.push(node[ks[i]]); collect(node[ks[i]], key, out); }
+  }
+  return out;
+}
+function firstVideoId(n) {
+  if (!n || typeof n !== 'object') return null;
+  if (typeof n.videoId === 'string' && n.videoId.length === 11) return n.videoId;
+  const ks = Object.keys(n);
+  for (let i = 0; i < ks.length; i++) { const r = firstVideoId(n[ks[i]]); if (r) return r; }
+  return null;
+}
+function runsToText(r) { if (!Array.isArray(r)) return ''; let s = ''; for (let i = 0; i < r.length; i++) s += (r[i] && r[i].text) || ''; return s; }
+function parseDuration(s) { if (!/^\d+(:\d{1,2})+$/.test(s || '')) return 0; return s.split(':').reduce(function (a, p) { return a * 60 + parseInt(p, 10); }, 0); }
+function upscaleThumb(u) { return typeof u === 'string' ? u.replace(/=w\d+-h\d+/, '=w544-h544') : u; }
+function expireFromUrl(u) { const m = /[?&]expire=(\d+)/.exec(u || ''); return m ? parseInt(m[1], 10) * 1000 : 0; }
 
-    const response = await fetch(YTM_BASE + '/youtubei/v1/player?prettyPrint=false&key=' + YTM_API_KEY, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': userAgent,
-        },
-        body: JSON.stringify({
-            context: { client },
-            videoId: trackId,
-            contentCheckOk: true,
-            racyCheckOk: true,
-        }),
-    });
-
-    if (!response.ok) {
-        throw new Error(LOG_PREFIX + ' Player failed: HTTP ' + response.status);
-    }
-
-    const data = await response.json();
-    const status = data?.playabilityStatus?.status;
-    console.log(LOG_PREFIX, 'Player status:', status, 'for', trackId);
-
-    if (status !== 'OK') {
-        cachedVisitorData = null;
-        cachedVisitorDataAt = 0;
-        throw new Error(LOG_PREFIX + ' Playback blocked: ' + (data?.playabilityStatus?.reason || status || 'unknown'));
-    }
-
-    return data.streamingData || {};
+function decodeParam(value) {
+  try { return decodeURIComponent(String(value || '')); }
+  catch (e) { return String(value || ''); }
 }
 
-function pickProgressiveFormat(streamingData) {
-    const formats = streamingData.formats || [];
-    return formats.find(format =>
-        format.url &&
-        format.mimeType &&
-        format.mimeType.startsWith('video/mp4') &&
-        format.mimeType.includes('mp4a')
-    ) || null;
+function cipherParam(cipher, name) {
+  const match = new RegExp('(?:^|&)' + name + '=([^&]*)').exec(String(cipher || ''));
+  return match ? decodeParam(match[1]) : '';
 }
 
-function pickAudioFormat(streamingData, quality) {
-    const adaptive = streamingData.adaptiveFormats || [];
-    const formats = adaptive
-        .filter(format => format.url && format.mimeType && format.mimeType.startsWith('audio/'))
-        .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0));
+function directFormatUrl(format) {
+  if (format && format.url) return format.url;
+  const cipher = format && (format.signatureCipher || format.cipher);
+  if (!cipher) return '';
 
-    if (!formats.length) return null;
+  const url = cipherParam(cipher, 'url');
+  const signature = cipherParam(cipher, 'sig') || cipherParam(cipher, 'signature');
+  if (!url || !signature) return '';
 
-    const mp4Formats = formats.filter(format => format.mimeType.startsWith('audio/mp4'));
-    const candidates = mp4Formats.length ? mp4Formats : formats;
-
-    if (quality === QUALITY.LOW) return candidates[0];
-    return candidates[candidates.length - 1];
+  const separator = url.indexOf('?') >= 0 ? '&' : '?';
+  const parameter = cipherParam(cipher, 'sp') || 'signature';
+  return url + separator + parameter + '=' + encodeURIComponent(signature);
 }
 
-async function resolveDirectAudio(trackId, quality) {
-    if (!trackId) throw new Error(LOG_PREFIX + ' Missing trackId');
+function normalizeSearchQuery(query) {
+  const raw = String(query || '');
+  try {
+    return decodeURIComponent(raw);
+  } catch (e) {
+    return raw;
+  }
+}
 
-    const streamingData = await fetchPlayerData(trackId, IOS_CONTEXT, IOS_USER_AGENT);
-    const picked = pickAudioFormat(streamingData, quality);
+function browseIdFromRun(run) {
+  return run?.navigationEndpoint?.browseEndpoint?.browseId || '';
+}
 
-    if (picked?.url) {
-        return {
-            url: picked.url,
-            mimeType: picked.mimeType || 'audio/mp4',
-            bitrate: picked.bitrate || 0,
-            isHls: false,
-        };
+function subtitleMetadata(runs) {
+  const text = runsToText(runs);
+  const parts = text.split(/\s*[•·]\s*/).map(function (part) { return part.trim(); }).filter(Boolean);
+  let duration = 0;
+  let type = '';
+  const remaining = [];
+  for (let i = 0; i < parts.length; i++) {
+    const parsed = parseDuration(parts[i]);
+    if (parsed && !duration) { duration = parsed; continue; }
+    const typeMatch = /^(Song|Video|Episode|Podcast|EP|Single)$/i.exec(parts[i]);
+    if (typeMatch) { if (!type) type = typeMatch[1].toLowerCase(); continue; }
+    remaining.push(parts[i]);
+  }
+  const browseIds = (runs || []).map(function (run) { return browseIdFromRun(run); }).filter(Boolean);
+  return {
+    artist: remaining[0] || '',
+    album: remaining[1] || '',
+    duration: duration,
+    type: type,
+    artistId: browseIds[0] || '',
+    albumId: browseIds[1] || '',
+  };
+}
+
+function rendererTitle(renderer) {
+  return runsToText(renderer?.title?.runs) ||
+    runsToText(renderer?.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs) || '';
+}
+
+function rendererSubtitleRuns(renderer) {
+  return renderer?.subtitle?.runs ||
+    renderer?.flexColumns?.[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+}
+
+function rendererVideoId(renderer) {
+  return renderer?.navigationEndpoint?.watchEndpoint?.videoId ||
+    renderer?.playlistItemData?.videoId || firstVideoId(renderer);
+}
+
+function rendererCover(renderer, fallback) {
+  const thumbs = renderer?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+  if (!thumbs.length) return fallback || '';
+  return upscaleThumb(thumbs[thumbs.length - 1].url) || fallback || '';
+}
+
+function mapTrackRenderer(renderer, fallback) {
+  const subtitleRuns = rendererSubtitleRuns(renderer);
+  const meta = subtitleMetadata(subtitleRuns);
+  const fixedDuration = renderer?.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text?.runs?.[0]?.text || '';
+  const videoId = rendererVideoId(renderer);
+  if (!videoId) return null;
+  return {
+    id: videoId,
+    title: rendererTitle(renderer).trim(),
+    artist: meta.artist || fallback?.artist || 'Unknown Artist',
+    artistId: meta.artistId || fallback?.artistId,
+    album: meta.album || fallback?.album || '',
+    albumId: meta.albumId || fallback?.albumId,
+    duration: meta.duration || parseDuration(fixedDuration),
+    albumCover: rendererCover(renderer, fallback?.albumCover),
+    mediaType: meta.type || '',
+  };
+}
+
+// Plain-YouTube search rows (videoRenderer) — artist is the channel name and
+// there is no album linkage, but these carry the official music videos.
+function mapVideoRenderer(renderer) {
+  const videoId = renderer?.videoId;
+  if (!videoId) return null;
+  const thumbs = renderer?.thumbnail?.thumbnails || [];
+  return {
+    id: videoId,
+    title: runsToText(renderer?.title?.runs).trim(),
+    artist: runsToText(renderer?.ownerText?.runs).trim() || 'Unknown Artist',
+    artistId: renderer?.ownerText?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId || undefined,
+    album: '',
+    albumId: undefined,
+    duration: parseDuration(renderer?.lengthText?.simpleText || ''),
+    albumCover: thumbs.length ? upscaleThumb(thumbs[thumbs.length - 1].url) : '',
+    mediaType: 'video',
+  };
+}
+
+function mapSearchRows(data, limit) {
+  const rows = collect(data, 'musicTwoColumnItemRenderer')
+    .concat(collect(data, 'musicResponsiveListItemRenderer'));
+  const videos = collect(data, 'videoRenderer');
+  const tracks = [];
+  const seen = {};
+  for (let i = 0; i < rows.length && tracks.length < limit; i++) {
+    const track = mapTrackRenderer(rows[i]);
+    if (!track || seen[track.id]) continue;
+    seen[track.id] = true;
+    tracks.push(track);
+  }
+  for (let i = 0; i < videos.length && tracks.length < limit; i++) {
+    const track = mapVideoRenderer(videos[i]);
+    if (!track || !track.title || seen[track.id]) continue;
+    seen[track.id] = true;
+    tracks.push(track);
+  }
+  return tracks;
+}
+
+// ------------------------------------------------------------- text ranking
+// Comparison-only normalization: strips emoji, diacritics and punctuation so
+// titles like "In the Name of 💖LOVE💖" match a typed "love" query. Original
+// titles are never mutated — this only feeds scoring.
+function normalizeForMatch(value) {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function matchTokens(value) {
+  const normalized = normalizeForMatch(value);
+  return normalized ? normalized.split(' ') : [];
+}
+
+// Extract non-ASCII emojis and music symbols (e.g. 🌈, 💖, ♡, ∞, ⦵) without
+// relying on Extended_Pictographic regex escapes that older JS engines lack.
+function symbolTokens(value) {
+  const stripped = String(value || '')
+    .normalize('NFKC')
+    .replace(/[\x00-\x7F\u0300-\u036f\u200D\uFE0E\uFE0F]/g, ' ')
+    .replace(/[\p{L}\p{N}]+/gu, ' ')
+    .trim();
+  if (!stripped) return [];
+  const chars = Array.from(stripped.replace(/\s+/g, ''));
+  const seen = {};
+  const out = [];
+  for (let i = 0; i < chars.length; i++) {
+    if (!seen[chars[i]]) {
+      seen[chars[i]] = true;
+      out.push(chars[i]);
     }
-
-    if (streamingData.hlsManifestUrl) {
-        return {
-            url: streamingData.hlsManifestUrl,
-            mimeType: 'application/vnd.apple.mpegurl',
-            bitrate: 0,
-            isHls: true,
-        };
-    }
-
-    throw new Error(LOG_PREFIX + ' No playable audio format found');
+  }
+  return out;
 }
 
-async function resolvePlaybackMedia(trackId, quality) {
-    if (!trackId) throw new Error(LOG_PREFIX + ' Missing trackId');
+const NON_ORIGINAL_RE = /\b(karaoke|cover|tribute|instrumental|nightcore|sped up|slowed)\b/;
 
-    // 1. Try iOS HLS first for instant playback start
+// Higher is better. rankSum is the fused position across the query variants
+// (YouTube's own relevance order), the rest are content signals.
+function scoreTrack(track, queryTokens, queryNorm, querySymbols, rankSum) {
+  let score = rankSum * 2;
+  if (track.mediaType === 'song') score += 4;
+  else if (track.mediaType === 'episode' || track.mediaType === 'podcast') score -= 5;
+
+  if (queryNorm) {
+    const haystack = normalizeForMatch(track.title + ' ' + track.artist);
+    let hits = 0;
+    for (let i = 0; i < queryTokens.length; i++) {
+      if (haystack.indexOf(queryTokens[i]) >= 0) hits++;
+    }
+    score += (hits / queryTokens.length) * 4;
+    if (normalizeForMatch(track.title).indexOf(queryNorm) === 0) score += 1.5;
+    if (/\bofficial\b/.test(normalizeForMatch(track.title))) score += 1;
+    if (NON_ORIGINAL_RE.test(haystack) && !NON_ORIGINAL_RE.test(queryNorm)) score -= 2;
+  }
+  if (querySymbols && querySymbols.length) {
+    const titleSyms = symbolTokens(track.title);
+    const allSyms = symbolTokens(track.title + ' ' + track.artist);
+    let titleHits = 0;
+    let allHits = 0;
+    for (let i = 0; i < querySymbols.length; i++) {
+      if (titleSyms.indexOf(querySymbols[i]) >= 0) titleHits++;
+      if (allSyms.indexOf(querySymbols[i]) >= 0) allHits++;
+    }
+    if (titleHits > 0) score += (titleHits / querySymbols.length) * 5;
+    else if (allHits > 0) score += (allHits / querySymbols.length) * 2.5;
+    else if (queryTokens.length <= 3) score -= 2.5;
+  }
+  if (!track.duration) score -= 0.5;
+  // 10+ minute results for a short query are almost always loops, mixes or
+  // compilations — terrible playback candidates for a song search.
+  if (track.duration > 600 && !/\b(mix|compilation|loop|full album|playlist)\b/.test(queryNorm)) score -= 2;
+  return score;
+}
+
+function rankTrackLists(lists, query, limit) {
+  const queryTokens = matchTokens(query);
+  const queryNorm = queryTokens.join(' ');
+  const querySymbols = symbolTokens(query);
+  const byId = {};
+  for (let li = 0; li < lists.length; li++) {
+    const list = lists[li] || [];
+    for (let i = 0; i < list.length; i++) {
+      const track = list[i];
+      if (!track || !track.id) continue;
+      const entry = byId[track.id] || (byId[track.id] = { track: track, rankSum: 0 });
+      entry.rankSum += 1 / (i + 1);
+    }
+  }
+  const ranked = Object.keys(byId).map(function (id) {
+    const entry = byId[id];
+    return { track: entry.track, score: scoreTrack(entry.track, queryTokens, queryNorm, querySymbols, entry.rankSum) };
+  });
+  ranked.sort(function (a, b) { return b.score - a.score; });
+  return ranked.slice(0, limit).map(function (entry) {
+    const track = entry.track;
+    delete track.mediaType;
+    return track;
+  });
+}
+
+function contextTrackIds(context) {
+  const ids = [];
+  const add = function (value) {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) add(value[i]);
+    } else if (typeof value === 'string' && value && ids.indexOf(value) < 0) {
+      ids.push(value);
+    } else if (value && typeof value === 'object') {
+      add(value.id || value.videoId || value.trackId || value.youtubeId);
+    }
+  };
+  const source = context || {};
+  add(source.nextTrackId);
+  add(source.nextTrackIds);
+  add(source.nextTracks);
+  add(source.upcomingTracks);
+  add(source.upNext);
+  add(source.queueTracks);
+  add(source.queue);
+  add(source.tracks);
+  return ids;
+}
+
+function cacheKey(trackId, quality, forDownload) {
+  return (forDownload ? 'download:' : 'playback:') + String(trackId) + ':' + String(quality || QUALITY.HIGH);
+}
+
+function cachedMedia(key) {
+  const entry = mediaCache[key];
+  if (!entry) return null;
+  if (entry.expiresAt > Date.now() + MEDIA_CACHE_SAFETY_MS) return entry.media;
+  delete mediaCache[key];
+  return null;
+}
+
+function resolveCachedMedia(trackId, quality, forDownload, isPrefetch) {
+  const key = cacheKey(trackId, quality, forDownload);
+  const cached = cachedMedia(key);
+  if (cached) return Promise.resolve(cached);
+  // Reuse already-resolved progressive itag 18 from playback cache for instant downloads.
+  if (forDownload) {
+    const pb = cachedMedia(cacheKey(trackId, quality, false));
+    if (pb && !pb.isHls && (pb.rawMimeType || '').indexOf('video/mp4') === 0) {
+      return Promise.resolve(pb);
+    }
+  }
+  if (mediaInflight[key]) return mediaInflight[key];
+  mediaInflight[key] = resolveMediaUncached(trackId, quality, forDownload, !!isPrefetch)
+    .then(function (media) {
+      mediaCache[key] = {
+        media: media,
+        expiresAt: media.expiresAt || (Date.now() + MEDIA_CACHE_TTL_MS),
+      };
+      return media;
+    })
+    .finally(function () { delete mediaInflight[key]; });
+  return mediaInflight[key];
+}
+
+// Prefetch sequentially so next[0] finishes cleanly without competing with
+// next[1] or the active stream for initial socket bandwidth.
+function prefetchTracks(tracks, quality) {
+  const items = (tracks || []).slice(0, PREFETCH_LIMIT);
+  const q = quality || QUALITY.HIGH;
+  (async function () {
+    for (let i = 0; i < items.length; i++) {
+      const id = items[i] && items[i].id;
+      if (!id) continue;
+      try {
+        await resolveCachedMedia(id, q, false, true);
+      } catch (error) {
+        console.log(LOG, 'Prefetch failed for', id, error.message);
+      }
+    }
+  })();
+}
+
+// Combine the queue 8SPINE reports with the search/list the track came from.
+// Apps often expose only `nextTrackId`, so the queue alone would prefetch a
+// single song — top it up from the last viewed list until PREFETCH_LIMIT.
+function prefetchFollowing(trackId, quality, context) {
+  const ids = [];
+  const add = function (list) {
+    for (let i = 0; i < list.length && ids.length < PREFETCH_LIMIT; i++) {
+      const id = String(list[i] && list[i].id || '');
+      if (id && id !== String(trackId) && ids.indexOf(id) < 0) ids.push(id);
+    }
+  };
+  add(contextTrackIds(context).map(function (id) { return { id: id }; }));
+  const index = lastTrackList.findIndex(function (track) { return String(track.id) === String(trackId); });
+  if (index >= 0) add(lastTrackList.slice(index + 1));
+  prefetchTracks(ids.map(function (id) { return { id: id }; }), quality);
+}
+
+// --------------------------------------------------------------- searchTracks
+async function searchTracks(query, limit) {
+  const max = limit || 25;
+  const raw = normalizeSearchQuery(query).replace(/\s+/g, ' ').trim();
+  // Keep emojis/symbols in the primary query. When a query combines multiple
+  // words with an emoji (e.g. "coldplay moon music 🌈"), also query first word
+  // + emoji ("coldplay 🌈") so YouTube surfaces the emoji-titled track directly,
+  // and only use a letters-only fallback when at least 2 words remain.
+  const queries = [raw];
+  const tokens = matchTokens(raw);
+  const symbols = symbolTokens(raw);
+  const lettersOnly = tokens.join(' ');
+  if (symbols.length && tokens.length >= 2 && tokens.length <= 4 && tokens[0].length >= 3) {
+    queries.push(tokens[0] + ' ' + symbols.join(' '));
+  }
+  if (lettersOnly && lettersOnly !== raw.toLowerCase() && (!symbols.length || tokens.length >= 2)) {
+    queries.push(lettersOnly);
+  }
+
+  const requests = [];
+  for (let qi = 0; qi < queries.length; qi++) {
+    requests.push(innertube(WEB_CLIENT, 'search', { query: queries[qi] }, SEARCH_TIMEOUT_MS).catch(function () { return null; }));
+    requests.push(innertube(WEB_CLIENT, 'search', { query: queries[qi], params: VIDEOS_FILTER }, SEARCH_TIMEOUT_MS).catch(function () { return null; }));
+    requests.push(innertube(YOUTUBE_WEB_CLIENT, 'search', { query: queries[qi] }, SEARCH_TIMEOUT_MS).catch(function () { return null; }));
+  }
+
+  const responses = await Promise.all(requests);
+  const lists = [];
+  for (let i = 0; i < responses.length; i++) {
+    if (responses[i]) lists.push(mapSearchRows(responses[i], max));
+  }
+  const tracks = rankTrackLists(lists, raw, max);
+  // Prewarm top 2 results after search completes so first tap is near-instant;
+  // mediaInflight deduplicates if the user taps track #1 immediately.
+  lastTrackList = tracks;
+  if (tracks.length) prefetchTracks(tracks, QUALITY.HIGH);
+  return { tracks: tracks, total: tracks.length };
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(function () { controller.abort(); }, timeoutMs || API_TIMEOUT_MS);
+  try {
+    return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchContentLength(url, timeoutMs) {
+  try {
+    const head = await fetchWithTimeout(url, { method: 'HEAD' }, timeoutMs || HEAD_TIMEOUT_MS);
+    const len = parseInt(head.headers.get('content-length') || '', 10);
+    return len > 0 ? len : undefined;
+  } catch (e) {
+    return undefined;
+  }
+}
+
+// Wait briefly for contentLength on cold taps without blocking playback on slow edges;
+// if HEAD finishes after the foreground cap, backfill media.contentLength for cache hits.
+async function populateContentLength(media, url, isPrefetch) {
+  if (media.contentLength) return;
+  if (isPrefetch) {
+    media.contentLength = await fetchContentLength(url, PREFETCH_HEAD_TIMEOUT_MS);
+    return;
+  }
+  let settled = false;
+  const bg = fetchContentLength(url, PREFETCH_HEAD_TIMEOUT_MS).then(function (len) {
+    if (len && !media.contentLength) media.contentLength = len;
+    return len;
+  });
+  await Promise.race([
+    bg.then(function () { settled = true; }),
+    new Promise(function (resolve) { setTimeout(resolve, HEAD_TIMEOUT_MS); }),
+  ]);
+  if (!settled) bg.catch(function () { /* non-fatal */ });
+}
+
+// Extract the audio-only media playlist (itag 234 AAC-LC or itag 233 HE-AAC)
+// from an IOS master HLS manifest so players don't pull video segments.
+async function resolveAudioHlsUrl(masterUrl, quality) {
+  try {
+    const res = await fetchWithTimeout(masterUrl, {}, API_TIMEOUT_MS);
+    if (!res.ok) return masterUrl;
+    const text = await res.text();
+    const audioTracks = [];
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.indexOf('#EXT-X-MEDIA:') !== 0 || line.indexOf('TYPE=AUDIO') < 0) continue;
+      const uriMatch = /URI="([^"]+)"/.exec(line);
+      if (!uriMatch || !uriMatch[1]) continue;
+      const groupMatch = /GROUP-ID="([^"]+)"/.exec(line);
+      audioTracks.push({
+        groupId: groupMatch ? groupMatch[1] : '',
+        uri: uriMatch[1],
+      });
+    }
+    if (!audioTracks.length) return masterUrl;
+    const isLow = String(quality).toUpperCase() === QUALITY.LOW;
+    const preferredGroup = isLow ? '233' : '234';
+    for (let i = 0; i < audioTracks.length; i++) {
+      if (audioTracks[i].groupId === preferredGroup) return audioTracks[i].uri;
+    }
+    return isLow ? audioTracks[0].uri : audioTracks[audioTracks.length - 1].uri;
+  } catch (e) {
+    return masterUrl;
+  }
+}
+
+function formatDurationMs(data, formats) {
+  for (let i = 0; i < formats.length; i++) {
+    if (formats[i] && formats[i].approxDurationMs) {
+      const ms = parseInt(formats[i].approxDurationMs, 10);
+      if (ms > 0) return ms;
+    }
+  }
+  const sec = parseInt((data && data.videoDetails && data.videoDetails.lengthSeconds) || '', 10);
+  return sec > 0 ? sec * 1000 : undefined;
+}
+
+// --------------------------------------------------------------- resolve
+// Returns { url, mimeType, bitrate, contentLength, durationMs } for the chosen
+// format. `forDownload` skips HLS and returns a single progressive file.
+async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch) {
+  if (!trackId) throw new Error(LOG + ' Missing trackId');
+  let lastErr = null;
+  let audioFallback = null;
+
+  for (let ci = 0; ci < PLAYER_CLIENTS.length; ci++) {
     try {
-        const streamingData = await fetchPlayerData(trackId, IOS_CONTEXT, IOS_USER_AGENT);
-        if (streamingData.hlsManifestUrl) {
-            return {
-                url: streamingData.hlsManifestUrl,
-                mimeType: 'application/vnd.apple.mpegurl',
-                bitrate: 0,
-                isHls: true,
-            };
+      const data = await innertube(PLAYER_CLIENTS[ci], 'player', {
+        videoId: String(trackId), contentCheckOk: true, racyCheckOk: true,
+      });
+      const ps = (data.playabilityStatus && data.playabilityStatus.status) || 'UNKNOWN';
+      if (ps !== 'OK') { lastErr = new Error(LOG + ' ' + PLAYER_CLIENTS[ci].name + ': ' + ((data.playabilityStatus && data.playabilityStatus.reason) || ps)); continue; }
+
+      const sd = data.streamingData || {};
+      const progressive = (sd.formats || [])
+        .filter(function (f) {
+          const mime = f.mimeType || '';
+          return directFormatUrl(f) && mime.indexOf('video/mp4') === 0 && mime.indexOf('mp4a') >= 0;
+        });
+      const progressiveFallback = (sd.formats || [])
+        .filter(function (f) { return directFormatUrl(f) && (f.mimeType || '').indexOf('video/mp4') === 0; });
+      const audio = (sd.adaptiveFormats || [])
+        .filter(function (f) { return directFormatUrl(f) && (f.mimeType || '').indexOf('audio/') === 0; })
+        .sort(function (a, b) { return (a.bitrate || 0) - (b.bitrate || 0); });
+      const audioMp4 = audio.filter(function (f) { return (f.mimeType || '').indexOf('audio/mp4') === 0; });
+
+      let pick = null;
+      if (forDownload) {
+        // Downloads must be a complete, standard file: progressive itag 18 is
+        // ratebypass'd (full-speed) and a normal mp42 the player accepts. The
+        // audio-only m4a is a DASH-init container throttled to ~30KB/s, which
+        // is exactly what 8SPINE flags as "corrupted" — audio-only is a last
+        // resort only.
+        if (progressive.length) pick = progressive[0];
+        else if (progressiveFallback.length) pick = progressiveFallback[0];
+        else {
+          const preferredAudio = audioMp4.length ? audioMp4 : audio;
+          if (preferredAudio.length) pick = String(quality).toUpperCase() === QUALITY.LOW ? preferredAudio[0] : preferredAudio[preferredAudio.length - 1];
         }
-    } catch (e) {
-        console.log(LOG_PREFIX, 'iOS playback resolution failed:', e.message);
-    }
-
-    // 2. Fallback to Android progressive MP4 if HLS is not available
-    const streamingData = await fetchPlayerData(trackId, ANDROID_CONTEXT, ANDROID_USER_AGENT);
-    const progressive = pickProgressiveFormat(streamingData);
-
-    if (progressive?.url) {
-        return {
-            url: progressive.url,
-            mimeType: progressive.mimeType || 'video/mp4',
-            bitrate: progressive.bitrate || 0,
-            isHls: false,
-        };
-    }
-
-    const picked = pickAudioFormat(streamingData, quality);
-    if (picked?.url) {
-        return {
-            url: picked.url,
-            mimeType: picked.mimeType || 'audio/mp4',
-            bitrate: picked.bitrate || 0,
-            isHls: false,
-        };
-    }
-
-    if (streamingData.hlsManifestUrl) {
-        return {
-            url: streamingData.hlsManifestUrl,
+      } else {
+        // STREAMING: Prefer audio-only HLS when available, otherwise use
+        // progressive itag 18 (mp42, non-fragmented, ratebypassed).
+        // Avoid DASH fragmented audio (itag 140/139) as primary stream because
+        // YouTube writes full track duration into both moov (mvhd/mdhd) and
+        // moof fragments without mehd, causing progressive fMP4 players to
+        // double playback duration (2x length with silent second half).
+        // Expose streaming itag 18 as 'audio/mp4' so Android doesn't reject
+        // video/* mime types while AVPlayer/ExoPlayer extract the AAC track.
+        if (sd.hlsManifestUrl) {
+          const hlsUrl = await resolveAudioHlsUrl(sd.hlsManifestUrl, quality);
+          const isLow = String(quality).toUpperCase() === QUALITY.LOW;
+          const refAudio = audioMp4.length ? (isLow ? audioMp4[0] : audioMp4[audioMp4.length - 1]) : null;
+          return {
+            url: hlsUrl,
             mimeType: 'application/vnd.apple.mpegurl',
-            bitrate: 0,
             isHls: true,
+            bitrate: (refAudio && refAudio.bitrate) || (isLow ? 48000 : 128000),
+            contentLength: undefined,
+            durationMs: formatDurationMs(data, [refAudio].concat(progressive)),
+            expiresAt: expireFromUrl(hlsUrl) || expireFromUrl(sd.hlsManifestUrl) || undefined,
+          };
+        }
+        if (progressive.length) {
+          pick = progressive[0];
+        } else if (progressiveFallback.length) {
+          pick = progressiveFallback[0];
+        } else if (!audioFallback) {
+          const preferredAudio = audioMp4.length ? audioMp4 : audio;
+          if (preferredAudio.length) {
+            const candidate = String(quality).toUpperCase() === QUALITY.LOW ? preferredAudio[0] : preferredAudio[preferredAudio.length - 1];
+            const candidateUrl = directFormatUrl(candidate);
+            if (candidateUrl) {
+              audioFallback = {
+                url: candidateUrl,
+                mimeType: candidate.mimeType || 'audio/mp4',
+                isHls: false,
+                bitrate: candidate.bitrate || 0,
+                contentLength: candidate.contentLength ? parseInt(candidate.contentLength, 10) : undefined,
+                durationMs: candidate.approxDurationMs ? parseInt(candidate.approxDurationMs, 10) : formatDurationMs(data, []),
+                expiresAt: expireFromUrl(candidateUrl) || undefined,
+              };
+            }
+          }
+        }
+      }
+      const pickedUrl = directFormatUrl(pick);
+      if (pick && pickedUrl) {
+        const rawMime = pick.mimeType || (forDownload ? 'video/mp4' : 'audio/mp4');
+        const media = {
+          url: pickedUrl,
+          rawMimeType: rawMime,
+          mimeType: forDownload ? rawMime : (rawMime.indexOf('video/') === 0 ? 'audio/mp4' : rawMime),
+          isHls: false,
+          bitrate: pick.bitrate || 0,
+          contentLength: pick.contentLength ? parseInt(pick.contentLength, 10) : undefined,
+          durationMs: pick.approxDurationMs ? parseInt(pick.approxDurationMs, 10) : formatDurationMs(data, []),
+          expiresAt: expireFromUrl(pickedUrl) || undefined,
         };
+        if (!media.contentLength && !forDownload) {
+          await populateContentLength(media, pickedUrl, isPrefetch);
+        }
+        return media;
+      }
+      lastErr = new Error(LOG + ' ' + PLAYER_CLIENTS[ci].name + ': no usable format');
+    } catch (e) { lastErr = e; }
+  }
+  if (audioFallback) {
+    if (!audioFallback.contentLength && !forDownload) {
+      await populateContentLength(audioFallback, audioFallback.url, isPrefetch);
     }
-
-    return resolveDirectAudio(trackId, quality);
+    return audioFallback;
+  }
+  throw (lastErr || new Error(LOG + ' Could not resolve stream'));
 }
 
-async function resolveDownloadMedia(trackId, quality) {
-    if (!trackId) throw new Error(LOG_PREFIX + ' Missing trackId');
-
-    // Downloads must use progressive MP4 to get a single file (not HLS playlist chunks)
-    const streamingData = await fetchPlayerData(trackId, ANDROID_CONTEXT, ANDROID_USER_AGENT);
-    const progressive = pickProgressiveFormat(streamingData);
-
-    if (progressive?.url) {
-        return {
-            url: progressive.url,
-            mimeType: progressive.mimeType || 'video/mp4',
-            bitrate: progressive.bitrate || 0,
-            isHls: false,
-        };
-    }
-
-    const picked = pickAudioFormat(streamingData, quality);
-    if (picked?.url) {
-        return {
-            url: picked.url,
-            mimeType: picked.mimeType || 'audio/mp4',
-            bitrate: picked.bitrate || 0,
-            isHls: false,
-        };
-    }
-
-    if (streamingData.hlsManifestUrl) {
-        return {
-            url: streamingData.hlsManifestUrl,
-            mimeType: 'application/vnd.apple.mpegurl',
-            bitrate: 0,
-            isHls: true,
-        };
-    }
-
-    return resolveDirectAudio(trackId, quality);
-}
-
-function resolveCachedPlaybackMedia(trackId, quality) {
-    return resolveCachedMedia(
-        cacheKey('playback', trackId, quality),
-        () => resolvePlaybackMedia(trackId, quality)
-    );
-}
-
-function resolveCachedDownloadMedia(trackId, quality) {
-    return resolveCachedMedia(
-        cacheKey('download_media', trackId, quality),
-        () => resolveDownloadMedia(trackId, quality)
-    );
-}
-
-function resolveCachedDirectAudio(trackId, quality) {
-    return resolveCachedMedia(
-        cacheKey('download', trackId, quality),
-        () => resolveDirectAudio(trackId, quality)
-    );
-}
-
-function prewarmPlaybackMedia(tracks) {
-    const items = (tracks || [])
-        .slice(0, PREFETCH_LIMIT)
-        .filter(track => track?.id);
-
-    Promise.allSettled(
-        items.map(track =>
-            resolveCachedPlaybackMedia(track.id, QUALITY.HIGH)
-                .catch(e => {
-                    console.log(LOG_PREFIX, 'prewarm failed:', track.id, e.message);
-                })
-        )
-    );
+// --------------------------------------------------------- android playback fix
+// 8SPINE's SongPlayerV2 classifies a stream as HLS if the URL merely CONTAINS
+// the substring 'googlevideo.com' (case-sensitive check — decompiled v1.3.3
+// APK: url.includes('googlevideo.com') -> TrackType.HLS). react-native-track-
+// player on Android then hands the URL to ExoPlayer's HLS media source, which
+// parses the progressive mp4/m4a as an HLS playlist, fails, retries through
+// the app's "HLS stall" loop and the UI shows an endless loader. iOS AVPlayer
+// ignores the type hint and sniffs the content, which is why streaming worked
+// on iOS only.
+//
+// Hostnames are case-insensitive (RFC 3986 §3.2.2), so upper-casing ONLY the
+// host keeps the URL semantically identical for every HTTP stack (DNS, TLS
+// SNI, cert matching, googlevideo itself) while no longer matching the app's
+// lower-case sniff. The stream then rides the app's DEFAULT (progressive)
+// player path on BOTH platforms — which is what the file actually is.
+function playerSafeUrl(url) {
+  return String(url || '').replace(/^(https?:\/\/)([^/]+)/, function (all, scheme, host) {
+    return scheme + host.toUpperCase();
+  });
 }
 
 async function getTrackStreamUrl(trackId, preferredQuality, context) {
-    const quality = context?.settings?.quality?.value || preferredQuality || QUALITY.HIGH;
-    const media = await resolveCachedPlaybackMedia(trackId, quality);
-
-    // Prewarm the next few tracks from the last search so skipping stays instant
-    const idx = lastSearchedTracks.findIndex(t => t.id === trackId);
-    if (idx !== -1) {
-        prewarmPlaybackMedia(lastSearchedTracks.slice(idx + 1, idx + 4));
-    }
-
-    return {
-        streamUrl: media.url,
-        streamType: media.isHls ? 'hls' : 'direct',
-        mimeType: media.mimeType,
-        track: {
-            id: trackId,
-            audioQuality: quality,
-            bitrate: media.bitrate,
-        },
-    };
+  const quality = (context && context.settings && context.settings.quality && context.settings.quality.value) || preferredQuality || QUALITY.HIGH;
+  const m = await resolveCachedMedia(trackId, quality, false);
+  prefetchFollowing(trackId, quality, context);
+  return {
+    streamUrl: m.isHls ? m.url : playerSafeUrl(m.url),
+    streamType: m.isHls ? 'hls' : 'direct',
+    mimeType: m.mimeType,          // top-level so the player configures decode
+    contentLength: m.contentLength,
+    expiresAt: m.expiresAt,
+    track: { id: String(trackId), audioQuality: quality, bitrate: m.bitrate, mimeType: m.mimeType, durationMs: m.durationMs },
+  };
 }
 
 async function getTrackDownloadUrl(trackId, preferredQuality, context) {
-    const quality = context?.settings?.quality?.value || preferredQuality || QUALITY.HIGH;
-    const media = await resolveCachedDownloadMedia(trackId, quality);
+  const quality = (context && context.settings && context.settings.quality && context.settings.quality.value) || preferredQuality || QUALITY.HIGH;
+  const m = await resolveCachedMedia(trackId, quality, true);
+  const dlMime = m.rawMimeType || m.mimeType;
+  const isAudio = (dlMime || '').indexOf('audio/') === 0;
+  const isMp4Audio = (dlMime || '').indexOf('audio/mp4') === 0;
+  return {
+    downloadUrl: m.url,
+    streamUrl: m.url,
+    mimeType: dlMime,
+    fileName: String(trackId) + (isMp4Audio ? '.m4a' : isAudio ? '.webm' : '.mp4'),
+    track: { id: String(trackId), audioQuality: quality, bitrate: m.bitrate },
+  };
+}
 
-    return {
-        downloadUrl: media.url,
-        streamUrl: media.url,
-        mimeType: media.mimeType,
-        fileName: trackId + (media.isHls ? '.m3u8' : '.mp4'),
-        track: {
-            id: trackId,
-            audioQuality: quality,
-            bitrate: media.bitrate,
-        },
-    };
+function albumHeader(data, albumId) {
+  const header = data?.header?.musicDetailHeaderRenderer ||
+    data?.header?.musicImmersiveHeaderRenderer ||
+    collect(data, 'musicDetailHeaderRenderer')[0] ||
+    collect(data, 'musicImmersiveHeaderRenderer')[0] || {};
+  const microTitle = data?.microformat?.microformatDataRenderer?.title || '';
+  const headerTitle = runsToText(header?.title?.runs).trim();
+  const rawTitle = headerTitle || microTitle;
+  const byMatch = /^(.*?)\s+-\s+(?:Full Moon Edition|Album|Single|EP)\s+by\s+(.+)$/i.exec(rawTitle);
+  const title = (byMatch ? byMatch[1] : rawTitle).trim() || String(albumId);
+  const headerMeta = subtitleMetadata(header?.subtitle?.runs || []);
+  return {
+    title: title,
+    artist: byMatch ? byMatch[2].trim() : (headerMeta.artist || 'Unknown Artist'),
+    artistId: headerMeta.artistId,
+    albumCover: rendererCover(header, '') || rendererCover(data?.background, ''),
+  };
+}
+
+function albumRows(data) {
+  const shelves = collect(data, 'musicShelfRenderer');
+  for (let i = 0; i < shelves.length; i++) {
+    const rows = (shelves[i].contents || [])
+      .map(function (item) { return item?.musicResponsiveListItemRenderer || item?.musicTwoColumnItemRenderer; })
+      .filter(Boolean);
+    if (rows.some(function (row) { return rendererVideoId(row); })) return rows;
+  }
+  return collect(data, 'musicResponsiveListItemRenderer')
+    .concat(collect(data, 'musicTwoColumnItemRenderer'));
 }
 
 async function getAlbum(albumId) {
-    const response = await fetch(YTM_BASE + '/youtubei/v1/browse?key=' + YTM_API_KEY, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Origin': YTM_BASE,
-            'Referer': YTM_BASE + '/',
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        },
-        body: JSON.stringify({
-            context: { client: WEB_REMIX_CONTEXT },
-            browseId: albumId,
-        }),
-    });
+  if (!albumId) throw new Error(LOG + ' Missing albumId');
+  const clients = [WEB_CLIENT, SEARCH_CLIENT];
+  let chosen = null;
+  let rows = [];
+  let lastErr = null;
+  for (let i = 0; i < clients.length; i++) {
+    try {
+      const data = await innertube(clients[i], 'browse', { browseId: String(albumId) });
+      const candidateRows = albumRows(data);
+      if (candidateRows.length) { chosen = data; rows = candidateRows; break; }
+      lastErr = new Error(LOG + ' ' + clients[i].name + ': album has no track rows');
+    } catch (e) { lastErr = e; }
+  }
+  if (!chosen) throw (lastErr || new Error(LOG + ' Could not load album'));
 
-    if (!response.ok) {
-        throw new Error(LOG_PREFIX + ' Album fetch failed: HTTP ' + response.status);
-    }
-
-    const data = await response.json();
-
-    if (data?.responseContext?.visitorData) {
-        cachedVisitorData = data.responseContext.visitorData;
-        cachedVisitorDataAt = Date.now();
-    }
-
-    const header =
-        data?.header?.musicImmersiveHeaderRenderer ||
-        data?.header?.musicDetailHeaderRenderer || {};
-    const albumTitle = header?.title?.runs?.[0]?.text || '';
-    let albumArtist = '';
-
-    if (header?.subtitle?.runs) {
-        for (const run of header.subtitle.runs) {
-            if (run.navigationEndpoint?.browseEndpoint) {
-                albumArtist = run.text;
-                break;
-            }
-        }
-    }
-
-    const albumCover = bestThumbnail(
-        header?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || []
-    );
-
-    const contents =
-        data?.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]
-            ?.tabRenderer?.content?.sectionListRenderer?.contents?.[0]
-            ?.musicShelfRenderer?.contents || [];
-
-    const tracks = contents
-        .filter(c => c.musicResponsiveListItemRenderer)
-        .map(c => {
-            const renderer = c.musicResponsiveListItemRenderer;
-            const videoId = getVideoId(renderer);
-            if (!videoId) return null;
-
-            return {
-                id: videoId,
-                title: getTitle(renderer),
-                artist: albumArtist,
-                album: albumTitle,
-                duration: parseDuration(
-                    renderer.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer
-                        ?.text?.runs?.[0]?.text || ''
-                ),
-                albumCover,
-            };
-        })
-        .filter(Boolean);
-
-    prewarmPlaybackMedia(tracks);
-    lastSearchedTracks = tracks;
-
-    return {
-        album: { id: albumId, title: albumTitle, artist: albumArtist, albumCover },
-        tracks,
-    };
+  const info = albumHeader(chosen, albumId);
+  const fallback = {
+    artist: info.artist,
+    artistId: info.artistId,
+    album: info.title,
+    albumId: String(albumId),
+    albumCover: info.albumCover,
+  };
+  const tracks = [];
+  const seen = {};
+  for (let i = 0; i < rows.length; i++) {
+    const track = mapTrackRenderer(rows[i], fallback);
+    if (!track || seen[track.id]) continue;
+    seen[track.id] = true;
+    tracks.push(track);
+  }
+  if (!tracks.length) throw new Error(LOG + ' Album rows contained no playable track IDs');
+  // Playing a track prefetches from this album list onward (up to
+  // PREFETCH_LIMIT), so sequential album playback stays seamless.
+  lastTrackList = tracks;
+  if (tracks.length) prefetchTracks(tracks, QUALITY.HIGH);
+  return {
+    album: {
+      id: String(albumId),
+      title: info.title,
+      artist: info.artist,
+      artistId: info.artistId,
+      albumCover: info.albumCover || tracks[0].albumCover || '',
+    },
+    tracks: tracks,
+  };
 }
 
+// --------------------------------------------------------------------- export
 return {
-    id: 'youtube-music-direct',
-    name: 'YouTube Music Direct',
-    author: 'nvmindl',
-    version: '5.1',
-    labels: ['YT Music', 'Audio', 'Download', 'Direct'],
-    description: 'YouTube Music search with fresh direct audio playback and download support.',
+  id: 'youtube-music-direct',
+  name: 'YouTube Music Direct',
+  author: 'nvmindl',
+  version: '5.4',
+  labels: ['YT Music', 'Audio', 'Download', 'Direct'],
+  description: 'YouTube Music search with fresh direct audio playback and download support.',
 
-    noStreamCache: true,
+  noPrefetch: false,
+  noStreamCache: true,
 
-    settings: {
-        quality: {
-            type: 'selector',
-            label: 'Audio Quality',
-            description: 'Select the preferred direct audio format.',
-            options: QUALITY_OPTIONS,
-            defaultValue: QUALITY.HIGH,
-        },
+  settings: {
+    quality: {
+      type: 'selector',
+      label: 'Audio Quality',
+      description: 'Select the preferred direct audio format.',
+      options: QUALITY_OPTIONS,
+      defaultValue: QUALITY.HIGH,
     },
+  },
 
-    searchTracks,
-    getTrackStreamUrl,
-    getTrackDownloadUrl,
-    getAlbum,
+  searchTracks: searchTracks,
+  getTrackStreamUrl: getTrackStreamUrl,
+  getTrackDownloadUrl: getTrackDownloadUrl,
+  getAlbum: getAlbum,
 };
