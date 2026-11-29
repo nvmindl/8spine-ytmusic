@@ -76,9 +76,9 @@ const MEDIA_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const MEDIA_CACHE_SAFETY_MS = 30 * 1000;
 const PREFETCH_LIMIT = 2;
 // Cap mobile socket stalls tightly so search/resolve never hang 12s on a drop.
-const API_TIMEOUT_MS = 5000;
-const SEARCH_TIMEOUT_MS = 2800;
-const HEAD_TIMEOUT_MS = 600;
+const API_TIMEOUT_MS = 8000;
+const SEARCH_TIMEOUT_MS = 3200;
+const HEAD_TIMEOUT_MS = 2500;
 const PREFETCH_HEAD_TIMEOUT_MS = 2500;
 const mediaCache = {};
 const mediaInflight = {};
@@ -623,10 +623,12 @@ async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch) {
   let audioFallback = null;
 
   for (let ci = 0; ci < PLAYER_CLIENTS.length; ci++) {
-    try {
-      const data = await innertube(PLAYER_CLIENTS[ci], 'player', {
-        videoId: String(trackId), contentCheckOk: true, racyCheckOk: true,
-      });
+    const attempts = ci === 0 ? 2 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        const data = await innertube(PLAYER_CLIENTS[ci], 'player', {
+          videoId: String(trackId), contentCheckOk: true, racyCheckOk: true,
+        });
       const ps = (data.playabilityStatus && data.playabilityStatus.status) || 'UNKNOWN';
       if (ps !== 'OK') { lastErr = new Error(LOG + ' ' + PLAYER_CLIENTS[ci].name + ': ' + ((data.playabilityStatus && data.playabilityStatus.reason) || ps)); continue; }
 
@@ -721,7 +723,8 @@ async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch) {
         return media;
       }
       lastErr = new Error(LOG + ' ' + PLAYER_CLIENTS[ci].name + ': no usable format');
-    } catch (e) { lastErr = e; }
+      } catch (e) { lastErr = e; }
+    }
   }
   if (audioFallback) {
     if (!audioFallback.contentLength && !forDownload) {
@@ -867,7 +870,7 @@ return {
   id: 'youtube-music-direct',
   name: 'YouTube Music Direct',
   author: 'nvmindl',
-  version: '5.4',
+  version: '5.5',
   labels: ['YT Music', 'Audio', 'Download', 'Direct'],
   description: 'YouTube Music search with fresh direct audio playback and download support.',
 
