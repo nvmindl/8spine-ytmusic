@@ -17,7 +17,9 @@
 //     (Android's googlevideo-HLS sniff loop) or plays DOUBLED on iOS:
 //     fragmented audio (moov/mvhd carries the full duration, no mehd, plus
 //     moof fragments) makes 8SPINE report 2x duration with a silent second
-//     half. v5.6 gates itag 139/140 behind allowDashedAudio, default OFF.
+//     half. v5.7: DASH audio is served by default (allowDashedAudio=ON) — a
+//     throwing module just makes 8SPINE silently fall back to its internal
+//     youtube-se engine, which serves 48 kbps AND doubles too.
 //     So streaming serves progressive itag 18 (fast: ~180ms TTFB, un-throttled).
 //   * The return MUST include a top-level `mimeType` so the player knows how to
 //     decode the stream.
@@ -679,9 +681,10 @@ async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch, a
         // v5.6: IOS stopped returning hlsManifestUrl (verified: adaptive audio
         // only, all payload variants), so on bot-walled IPs every resolve fell
         // through to the itag-140 audioFallback and DOUBLED on iOS. DASH audio
-        // is now gated behind the allowDashedAudio setting, default OFF:
-        // walled networks fail fast with a reason instead of silently serving
-        // a 2x-duration stream, and downloads never save a doubled file.
+        // is now served by default (allowDashedAudio, default YES since v5.7):
+        // throwing here only makes 8SPINE silently fall back to its internal
+        // youtube-se engine (48 kbps, doubled as well). Downloads follow the
+        // same rule.
         if (sd.hlsManifestUrl) {
           const hlsUrl = await resolveAudioHlsUrl(sd.hlsManifestUrl, quality);
           const isLow = String(quality).toUpperCase() === QUALITY.LOW;
@@ -743,6 +746,10 @@ async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch, a
   }
   if (audioFallback) {
     if (!allowDashed) {
+      // v5.7: a throwing module never wins — 8SPINE's ModuleManager silently
+      // falls back to other modules and finally its INTERNAL youtube-se
+      // engine (48 kbps, doubled playback). Serving itag-140 here is strictly
+      // better than that fallback, so the gate is opt-in only.
       throw new Error(LOG + ' Only fragmented DASH audio available for this track (YouTube bot-walled this network); it plays at 2x duration in 8SPINE, so it is blocked. Retry on Wi-Fi, or enable "Allow DASH audio" in module settings.');
     }
     if (!audioFallback.contentLength && !forDownload) {
@@ -776,7 +783,10 @@ function playerSafeUrl(url) {
 
 async function getTrackStreamUrl(trackId, preferredQuality, context) {
   const quality = (context && context.settings && context.settings.quality && context.settings.quality.value) || preferredQuality || QUALITY.HIGH;
-  const allowDashed = !!(context && context.settings && context.settings.allowDashedAudio && String(context.settings.allowDashedAudio.value).toLowerCase() === 'yes');
+  // v5.7: default ON. If the app doesn't hydrate this setting (fresh install),
+  // context.settings.allowDashedAudio is undefined — that must mean YES, or a
+  // throwing module silently loses playback to 8SPINE's internal engine.
+  const allowDashed = !(context && context.settings && context.settings.allowDashedAudio && String(context.settings.allowDashedAudio.value).toLowerCase() === 'no');
   const m = await resolveCachedMedia(trackId, quality, false, false, allowDashed);
   prefetchFollowing(trackId, quality, context);
   return {
@@ -791,7 +801,8 @@ async function getTrackStreamUrl(trackId, preferredQuality, context) {
 
 async function getTrackDownloadUrl(trackId, preferredQuality, context) {
   const quality = (context && context.settings && context.settings.quality && context.settings.quality.value) || preferredQuality || QUALITY.HIGH;
-  const allowDashed = !!(context && context.settings && context.settings.allowDashedAudio && String(context.settings.allowDashedAudio.value).toLowerCase() === 'yes');
+  // v5.7: default ON (see getTrackStreamUrl).
+  const allowDashed = !(context && context.settings && context.settings.allowDashedAudio && String(context.settings.allowDashedAudio.value).toLowerCase() === 'no');
   const m = await resolveCachedMedia(trackId, quality, true, false, allowDashed);
   const dlMime = m.rawMimeType || m.mimeType;
   const isAudio = (dlMime || '').indexOf('audio/') === 0;
@@ -890,7 +901,7 @@ return {
   id: 'youtube-music-direct',
   name: 'YouTube Music Direct',
   author: 'nvmindl',
-  version: '5.6',
+  version: '5.7',
   labels: ['YT Music', 'Audio', 'Download', 'Direct'],
   description: 'YouTube Music search with fresh direct audio playback and download support.',
 
@@ -908,12 +919,12 @@ return {
     allowDashedAudio: {
       type: 'selector',
       label: 'Allow DASH audio fallback',
-      description: 'When YouTube offers only fragmented audio (bot-walled network): OFF fails cleanly; ON plays it anyway — 8SPINE shows 2x duration with a silent second half.',
+      description: 'When YouTube offers only fragmented audio (bot-walled network): ON serves itag-140 AAC 128k; OFF makes the module throw — 8SPINE then silently falls back to its INTERNAL youtube-se engine (48 kbps, still doubled). ON is strictly better: keep it ON.',
       options: [
-        { label: 'No — fail cleanly (Recommended)', value: 'no' },
-        { label: 'Yes — play anyway (doubled)', value: 'yes' },
+        { label: 'Yes — always serve (Recommended)', value: 'yes' },
+        { label: 'No — fail cleanly', value: 'no' },
       ],
-      defaultValue: 'no',
+      defaultValue: 'yes',
     },
   },
 
