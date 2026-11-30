@@ -13,7 +13,11 @@
 //
 //  Key lessons baked in:
 //   * 8SPINE's native player needs a self-contained PROGRESSIVE mp4 (itag 18)
-//     or HLS — a raw adaptive audio-only segment (itag 140) will NOT play.
+//     or HLS — a raw adaptive audio-only segment (itag 140) either fails
+//     (Android's googlevideo-HLS sniff loop) or plays DOUBLED on iOS:
+//     fragmented audio (moov/mvhd carries the full duration, no mehd, plus
+//     moof fragments) makes 8SPINE report 2x duration with a silent second
+//     half. v5.6 gates itag 139/140 behind allowDashedAudio, default OFF.
 //     So streaming serves progressive itag 18 (fast: ~180ms TTFB, un-throttled).
 //   * The return MUST include a top-level `mimeType` so the player knows how to
 //     decode the stream.
@@ -421,8 +425,8 @@ function contextTrackIds(context) {
   return ids;
 }
 
-function cacheKey(trackId, quality, forDownload) {
-  return (forDownload ? 'download:' : 'playback:') + String(trackId) + ':' + String(quality || QUALITY.HIGH);
+function cacheKey(trackId, quality, forDownload, allowDashed) {
+  return (forDownload ? 'download:' : 'playback:') + String(trackId) + ':' + String(quality || QUALITY.HIGH) + (allowDashed ? ':dash' : '');
 }
 
 function cachedMedia(key) {
@@ -433,19 +437,19 @@ function cachedMedia(key) {
   return null;
 }
 
-function resolveCachedMedia(trackId, quality, forDownload, isPrefetch) {
-  const key = cacheKey(trackId, quality, forDownload);
+function resolveCachedMedia(trackId, quality, forDownload, isPrefetch, allowDashed) {
+  const key = cacheKey(trackId, quality, forDownload, allowDashed);
   const cached = cachedMedia(key);
   if (cached) return Promise.resolve(cached);
   // Reuse already-resolved progressive itag 18 from playback cache for instant downloads.
   if (forDownload) {
-    const pb = cachedMedia(cacheKey(trackId, quality, false));
+    const pb = cachedMedia(cacheKey(trackId, quality, false, allowDashed));
     if (pb && !pb.isHls && (pb.rawMimeType || '').indexOf('video/mp4') === 0) {
       return Promise.resolve(pb);
     }
   }
   if (mediaInflight[key]) return mediaInflight[key];
-  mediaInflight[key] = resolveMediaUncached(trackId, quality, forDownload, !!isPrefetch)
+  mediaInflight[key] = resolveMediaUncached(trackId, quality, forDownload, !!isPrefetch, !!allowDashed)
     .then(function (media) {
       mediaCache[key] = {
         media: media,
@@ -467,7 +471,7 @@ function prefetchTracks(tracks, quality) {
       const id = items[i] && items[i].id;
       if (!id) continue;
       try {
-        await resolveCachedMedia(id, q, false, true);
+        await resolveCachedMedia(id, q, false, true, false);
       } catch (error) {
         console.log(LOG, 'Prefetch failed for', id, error.message);
       }
@@ -617,7 +621,10 @@ function formatDurationMs(data, formats) {
 // --------------------------------------------------------------- resolve
 // Returns { url, mimeType, bitrate, contentLength, durationMs } for the chosen
 // format. `forDownload` skips HLS and returns a single progressive file.
-async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch) {
+// `allowDashed` opts into fragmented DASH audio (itag 139/140) — OFF by
+// default because 8SPINE's progressive player doubles those files (2x
+// duration, silent second half, scrobblers report 2x).
+async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch, allowDashed) {
   if (!trackId) throw new Error(LOG + ' Missing trackId');
   let lastErr = null;
   let audioFallback = null;
@@ -654,7 +661,9 @@ async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch) {
         // resort only.
         if (progressive.length) pick = progressive[0];
         else if (progressiveFallback.length) pick = progressiveFallback[0];
-        else {
+        else if (allowDashed) {
+          // Opt-in only: a downloaded fMP4 m4a plays at 2x duration in
+          // 8SPINE, so never save one silently — see allowDashedAudio.
           const preferredAudio = audioMp4.length ? audioMp4 : audio;
           if (preferredAudio.length) pick = String(quality).toUpperCase() === QUALITY.LOW ? preferredAudio[0] : preferredAudio[preferredAudio.length - 1];
         }
@@ -667,6 +676,12 @@ async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch) {
         // double playback duration (2x length with silent second half).
         // Expose streaming itag 18 as 'audio/mp4' so Android doesn't reject
         // video/* mime types while AVPlayer/ExoPlayer extract the AAC track.
+        // v5.6: IOS stopped returning hlsManifestUrl (verified: adaptive audio
+        // only, all payload variants), so on bot-walled IPs every resolve fell
+        // through to the itag-140 audioFallback and DOUBLED on iOS. DASH audio
+        // is now gated behind the allowDashedAudio setting, default OFF:
+        // walled networks fail fast with a reason instead of silently serving
+        // a 2x-duration stream, and downloads never save a doubled file.
         if (sd.hlsManifestUrl) {
           const hlsUrl = await resolveAudioHlsUrl(sd.hlsManifestUrl, quality);
           const isLow = String(quality).toUpperCase() === QUALITY.LOW;
@@ -727,6 +742,9 @@ async function resolveMediaUncached(trackId, quality, forDownload, isPrefetch) {
     }
   }
   if (audioFallback) {
+    if (!allowDashed) {
+      throw new Error(LOG + ' Only fragmented DASH audio available for this track (YouTube bot-walled this network); it plays at 2x duration in 8SPINE, so it is blocked. Retry on Wi-Fi, or enable "Allow DASH audio" in module settings.');
+    }
     if (!audioFallback.contentLength && !forDownload) {
       await populateContentLength(audioFallback, audioFallback.url, isPrefetch);
     }
@@ -758,7 +776,8 @@ function playerSafeUrl(url) {
 
 async function getTrackStreamUrl(trackId, preferredQuality, context) {
   const quality = (context && context.settings && context.settings.quality && context.settings.quality.value) || preferredQuality || QUALITY.HIGH;
-  const m = await resolveCachedMedia(trackId, quality, false);
+  const allowDashed = !!(context && context.settings && context.settings.allowDashedAudio && String(context.settings.allowDashedAudio.value).toLowerCase() === 'yes');
+  const m = await resolveCachedMedia(trackId, quality, false, false, allowDashed);
   prefetchFollowing(trackId, quality, context);
   return {
     streamUrl: m.isHls ? m.url : playerSafeUrl(m.url),
@@ -772,7 +791,8 @@ async function getTrackStreamUrl(trackId, preferredQuality, context) {
 
 async function getTrackDownloadUrl(trackId, preferredQuality, context) {
   const quality = (context && context.settings && context.settings.quality && context.settings.quality.value) || preferredQuality || QUALITY.HIGH;
-  const m = await resolveCachedMedia(trackId, quality, true);
+  const allowDashed = !!(context && context.settings && context.settings.allowDashedAudio && String(context.settings.allowDashedAudio.value).toLowerCase() === 'yes');
+  const m = await resolveCachedMedia(trackId, quality, true, false, allowDashed);
   const dlMime = m.rawMimeType || m.mimeType;
   const isAudio = (dlMime || '').indexOf('audio/') === 0;
   const isMp4Audio = (dlMime || '').indexOf('audio/mp4') === 0;
@@ -870,7 +890,7 @@ return {
   id: 'youtube-music-direct',
   name: 'YouTube Music Direct',
   author: 'nvmindl',
-  version: '5.5',
+  version: '5.6',
   labels: ['YT Music', 'Audio', 'Download', 'Direct'],
   description: 'YouTube Music search with fresh direct audio playback and download support.',
 
@@ -884,6 +904,16 @@ return {
       description: 'Select the preferred direct audio format.',
       options: QUALITY_OPTIONS,
       defaultValue: QUALITY.HIGH,
+    },
+    allowDashedAudio: {
+      type: 'selector',
+      label: 'Allow DASH audio fallback',
+      description: 'When YouTube offers only fragmented audio (bot-walled network): OFF fails cleanly; ON plays it anyway — 8SPINE shows 2x duration with a silent second half.',
+      options: [
+        { label: 'No — fail cleanly (Recommended)', value: 'no' },
+        { label: 'Yes — play anyway (doubled)', value: 'yes' },
+      ],
+      defaultValue: 'no',
     },
   },
 
