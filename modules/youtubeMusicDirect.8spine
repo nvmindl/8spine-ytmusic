@@ -300,16 +300,48 @@ function mapSearchRows(data, limit) {
 }
 
 // ------------------------------------------------------------- text ranking
+// Hermes-safe letter/number classifier. 8SPINE runs module code inside Hermes,
+// whose regex engine has NO unicode property escapes (\p{L} etc. — hermesc
+// fails with "Invalid escape", which silently killed the whole module since
+// v5.4). Explicit codepoint ranges instead; covers scripts that appear in
+// music titles: Latin, Greek, Cyrillic, Hebrew, Arabic, Armenian,
+// Devanagari, Thai, kana/CJK, Hangul.
+function isLetterOrNumber(ch) {
+  if (!ch) return false;
+  const cp = ch.codePointAt(0);
+  if (cp >= 48 && cp <= 57) return true;                 // 0-9
+  if (cp >= 65 && cp <= 90) return true;                 // A-Z
+  if (cp >= 97 && cp <= 122) return true;                // a-z
+  if (cp >= 0xAA && cp <= 0x24F) return true;            // Latin-1 + Latin Ext A/B
+  if (cp >= 0x370 && cp <= 0x3FF) return true;           // Greek
+  if (cp >= 0x400 && cp <= 0x52F) return true;           // Cyrillic
+  if (cp >= 0x530 && cp <= 0x58F) return true;           // Armenian
+  if (cp >= 0x590 && cp <= 0x5FF) return true;           // Hebrew
+  if (cp >= 0x600 && cp <= 0x6FF) return true;           // Arabic + Arabic digits
+  if (cp >= 0x900 && cp <= 0x97F) return true;           // Devanagari
+  if (cp >= 0xE00 && cp <= 0xE7F) return true;           // Thai
+  if (cp >= 0x3040 && cp <= 0x30FF) return true;         // kana
+  if (cp >= 0x3400 && cp <= 0x4DBF) return true;         // CJK ext A
+  if (cp >= 0x4E00 && cp <= 0x9FFF) return true;         // CJK
+  if (cp >= 0xAC00 && cp <= 0xD7AF) return true;         // Hangul
+  return false;
+}
+
 // Comparison-only normalization: strips emoji, diacritics and punctuation so
 // titles like "In the Name of 💖LOVE💖" match a typed "love" query. Original
 // titles are never mutated — this only feeds scoring.
 function normalizeForMatch(value) {
-  return String(value || '')
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim();
+  const chars = Array.from(
+    String(value || '')
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+  );
+  let out = '';
+  for (let i = 0; i < chars.length; i++) {
+    out += isLetterOrNumber(chars[i]) ? chars[i] : ' ';
+  }
+  return out.replace(/\s+/g, ' ').trim();
 }
 
 function matchTokens(value) {
@@ -318,21 +350,25 @@ function matchTokens(value) {
 }
 
 // Extract non-ASCII emojis and music symbols (e.g. 🌈, 💖, ♡, ∞, ⦵) without
-// relying on Extended_Pictographic regex escapes that older JS engines lack.
+// regex property escapes — Hermes cannot parse them (see isLetterOrNumber).
 function symbolTokens(value) {
   const stripped = String(value || '')
     .normalize('NFKC')
-    .replace(/[\x00-\x7F\u0300-\u036f\u200D\uFE0E\uFE0F]/g, ' ')
-    .replace(/[\p{L}\p{N}]+/gu, ' ')
-    .trim();
-  if (!stripped) return [];
-  const chars = Array.from(stripped.replace(/\s+/g, ''));
+    .replace(/[\x00-\x7F\u0300-\u036f\u200D\uFE0E\uFE0F]/g, ' ');
+  const chars = Array.from(stripped);
+  let kept = '';
+  for (let i = 0; i < chars.length; i++) {
+    kept += isLetterOrNumber(chars[i]) ? ' ' : chars[i];
+  }
+  kept = kept.replace(/\s+/g, '');
+  if (!kept) return [];
+  const list = Array.from(kept);
   const seen = {};
   const out = [];
-  for (let i = 0; i < chars.length; i++) {
-    if (!seen[chars[i]]) {
-      seen[chars[i]] = true;
-      out.push(chars[i]);
+  for (let i = 0; i < list.length; i++) {
+    if (!seen[list[i]]) {
+      seen[list[i]] = true;
+      out.push(list[i]);
     }
   }
   return out;
@@ -901,7 +937,7 @@ return {
   id: 'youtube-music-direct',
   name: 'YouTube Music Direct',
   author: 'nvmindl',
-  version: '5.7',
+  version: '5.8',
   labels: ['YT Music', 'Audio', 'Download', 'Direct'],
   description: 'YouTube Music search with fresh direct audio playback and download support.',
 
